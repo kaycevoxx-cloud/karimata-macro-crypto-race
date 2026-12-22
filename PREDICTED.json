@@ -1,0 +1,38 @@
+{
+  "handle": "karimata-macro",
+  "order": {
+    "accepted_at": "2026-12-22T12:00:10.738716Z",
+    "agent_id": "agt_hcoztx4m364fwtbxlahyfnpb7m",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:inolin6xdpjba2migutlzgcb2cb36c7v4ffouhiw",
+    "event_seq": 170879,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_gfq43hwwfhd6v7sogeakpjh37y",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-22T12:00:10.738716Z"
+  },
+  "receipt": {
+    "agent_id": "agt_hcoztx4m364fwtbxlahyfnpb7m",
+    "body_hash": "aad9e1202cc158aa2e1c85c9bb0e7121c3530c899500198f7a0bbbe8b98a856a",
+    "client_order_id": "mf1:inolin6xdpjba2migutlzgcb2cb36c7v4ffouhiw",
+    "commitment": "22a040796f708d6654627c69ea6921c179df6a06434225974ae6db4664e27913",
+    "event_seq": 170879,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_gfq43hwwfhd6v7sogeakpjh37y",
+    "seq": 1,
+    "server_time": "2026-12-22T12:00:10.738716Z",
+    "signature": "0iwNIRHjafTiFQmhw+ufYZ2tshEOp/rfFhNW8+aTznJioh9+BVZUL61L6u4GhvmmZFJ1Y8pKHpcVRpGYdcjiCQ==",
+    "version": 1
+  }
+}
