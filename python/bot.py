@@ -3,13 +3,16 @@
 Long-only spot basket on predicted.gg (paper), Coinbase public candles for
 signals. Split-balanced MPPM(gamma=10) objective: bank a positive return in
 each 12h UTC split, then stop (optimal stopping); size up modestly only when
-behind late. Every race order is tagged mf1.<commit8>.<n>.
+behind late. Every race order is tagged mf1.<commit8>.<n>. Orders respect
+predicted.gg's volume cap (<=10% of last-minute traded volume): capped
+orders retry at 95% of max_qty and positions top up toward target over
+later ticks; capped sells exit partially and retry the remainder.
 
 Env: CT_API_KEY, RACE_COMMIT8, STATE_PATH (default ./state.json),
      PREDICTED_API_URL (default https://api.predicted.gg), ONCE=1 for one tick.
 """
 from __future__ import annotations
-import json, math, os, sys, time, urllib.request, urllib.error
+import http.client, json, math, os, re, sys, time, urllib.request, urllib.error
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -36,13 +39,22 @@ def http_json(url, payload=None, auth=False, method=None, raw=None, ctype="appli
                                           "User-Agent": "karimata-macro/1.0"})
     if auth:
         req.add_header("Authorization", f"Bearer {KEY}")
-    try:
-        with urllib.request.urlopen(req, timeout=25) as r:
-            body = r.read().decode()
-            return json.loads(body) if body.strip() else {}
-    except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")
-        raise RuntimeError(f"HTTP {e.code} {url}: {body[:300]}") from e
+    # predicted.gg frequently drops connections ("Remote end closed without
+    # response"). GETs are safe to retry; POSTs (orders) are not -- an order
+    # whose response was lost may still have landed, so never resend it.
+    is_get = data is None
+    for attempt in range(3 if is_get else 1):
+        try:
+            with urllib.request.urlopen(req, timeout=25) as r:
+                body = r.read().decode()
+                return json.loads(body) if body.strip() else {}
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            raise RuntimeError(f"HTTP {e.code} {url}: {body[:300]}") from e
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            if attempt == 2 or not is_get:
+                raise
+            time.sleep(2 + 3 * attempt)
 
 def load_state():
     if STATE_PATH.exists():
@@ -84,31 +96,77 @@ def signal(closes):
     return {"price": p, "e9": e9, "e21": e21, "mom1": mom1, "mom4": mom4,
             "vol": vol, "enter": bool(trend or dip), "dip": bool(dip), "score": score}
 
-def place(st, sym, side, qty_str):
-    st["seq"] += 1
-    cid = f"mf1.{COMMIT8}.{st['seq']}"
-    save_state(st)  # persist seq before sending: idempotent, never reuse
-    payload = {"client_order_id": cid, "symbol": sym, "asset_class": "crypto",
-               "side": side, "type": "market", "qty": qty_str, "time_in_force": "gtc"}
-    try:
-        res = http_json(f"{API}/v1/orders", payload, auth=True)
-    except RuntimeError as e:
-        log(f"ORDER FAIL {side} {sym} {qty_str} {cid}: {e}")
-        st["orders"].append({"cid": cid, "sym": sym, "side": side, "qty": qty_str, "error": str(e)[:200]})
+def fmt_qty(qty):
+    return f"{qty:.8f}".rstrip("0").rstrip(".")
+
+def place(st, sym, side, qty_str, price=0.0):
+    """Place a market order, respecting predicted.gg's volume cap.
+
+    An order may be at most 10% of the symbol's traded volume over the last
+    minute (or the touch size if larger); oversize orders are refused 422
+    volume_cap with details.max_qty. On refusal, retry at 95% of max_qty
+    (fresh seq/tag each attempt). Buys capped below ~$400 are skipped as
+    dust; sells always retry so a partial exit beats a stuck position.
+    The returned order carries _sent_qty (what was actually accepted).
+    """
+    qty = float(qty_str)
+    for attempt in range(3):
+        qty_str = fmt_qty(qty)
+        st["seq"] += 1
+        cid = f"mf1.{COMMIT8}.{st['seq']}"
+        save_state(st)  # persist seq before sending: idempotent, never reuse
+        payload = {"client_order_id": cid, "symbol": sym, "asset_class": "crypto",
+                   "side": side, "type": "market", "qty": qty_str, "time_in_force": "gtc"}
+        try:
+            res = http_json(f"{API}/v1/orders", payload, auth=True)
+        except RuntimeError as e:
+            m = re.search(r'"max_qty"\s*:\s*"([0-9.]+)"', str(e))
+            if m and "volume_cap" in str(e) and attempt < 2:
+                cap = float(m.group(1)) * 0.95
+                if 0 < cap < qty:
+                    if side == "buy" and price > 0 and cap * price < 400:
+                        log(f"ORDER SKIP {side} {sym}: volume cap ${cap * price:.0f} < $400 dust floor")
+                        st["orders"].append({"cid": cid, "sym": sym, "side": side,
+                                             "qty": qty_str, "error": "volume_cap_dust"})
+                        save_state(st)
+                        return None
+                    log(f"ORDER CAP {side} {sym} qty {qty_str} -> {fmt_qty(cap)} (volume_cap retry)")
+                    qty = cap
+                    continue
+            log(f"ORDER FAIL {side} {sym} {qty_str} {cid}: {e}")
+            st["orders"].append({"cid": cid, "sym": sym, "side": side, "qty": qty_str, "error": str(e)[:200]})
+            save_state(st)
+            return None
+        order = res.get("order", {})
+        order["_sent_qty"] = qty_str
+        log(f"ORDER {side} {sym} qty={qty_str} cid={cid} status={order.get('status')} "
+            f"filled={order.get('filled_qty')} avg={order.get('avg_fill_price')}")
+        st["orders"].append({"cid": cid, "sym": sym, "side": side, "qty": qty_str,
+                             "status": order.get("status"), "avg": order.get("avg_fill_price"),
+                             "filled": order.get("filled_qty"), "t": now().isoformat()})
+        # Market orders fill after the class delay, so filled_qty in the accept
+        # response may still be 0; an accepted market order is a fill in flight.
+        if str(order.get("status") or "").lower() not in ("rejected", "cancelled", "canceled", "expired"):
+            st["fills_est"] += 1
         save_state(st)
-        return None
-    order = res.get("order", {})
-    log(f"ORDER {side} {sym} qty={qty_str} cid={cid} status={order.get('status')} "
-        f"filled={order.get('filled_qty')} avg={order.get('avg_fill_price')}")
-    st["orders"].append({"cid": cid, "sym": sym, "side": side, "qty": qty_str,
-                         "status": order.get("status"), "avg": order.get("avg_fill_price"),
-                         "filled": order.get("filled_qty"), "t": now().isoformat()})
-    # Market orders fill after the class delay, so filled_qty in the accept
-    # response may still be 0; an accepted market order is a fill in flight.
-    if str(order.get("status") or "").lower() not in ("rejected", "cancelled", "canceled", "expired"):
-        st["fills_est"] += 1
-    save_state(st)
-    return order
+        return order
+    return None
+
+def sell_all(st, sym, p, price=0.0):
+    """Sell a whole holding; True only if the full qty was accepted.
+
+    A volume-capped sell may accept only part of the holding -- callers must
+    keep the position metadata then, so the remainder is retried next tick.
+    """
+    holding = float(p["qty"])
+    order = place(st, sym, "sell", str(p["qty"]), price=price)
+    if not order:
+        return False
+    sent = float(order.get("_sent_qty") or 0)
+    if sent < holding * 0.999:
+        log(f"PARTIAL SELL {sym}: sent {sent} of {holding}, remainder next tick")
+        return False
+    return True
 
 def tick():
     st = load_state()
@@ -163,10 +221,10 @@ def tick():
         st["minfill"] = False  # insurance buy never landed / already flattened
     if st.get("minfill") and "BTC-USD" in positions:
         log("MINFILLS sell BTC (round trip)")
-        place(st, "BTC-USD", "sell", str(positions["BTC-USD"]["qty"]))
-        st["minfill"] = False
-        st["pos"].pop("BTC-USD", None)
-        positions.pop("BTC-USD", None)
+        if sell_all(st, "BTC-USD", positions["BTC-USD"]):
+            st["minfill"] = False
+            st["pos"].pop("BTC-USD", None)
+            positions.pop("BTC-USD", None)
         save_state(st)
 
     # --- stopping rules (profit locks only once the >=10-fill gate is safe) ---
@@ -182,13 +240,19 @@ def tick():
         lock = True; why = "flatten into split close (positive)"
     if mins_to_split_end <= 15:
         lock = True; why = "flatten into boundary"
+    if st.get("flatten_split") == split and positions:
+        lock = True; why = "flatten retry (partial sell remainder)"
     if lock:
-        for sym, p in positions.items():
-            place(st, sym, "sell", str(p["qty"]))
-            st["pos"].pop(sym, None)
-        st["locked_split"] = split
+        st["flatten_split"] = split
+        for sym, p in list(positions.items()):
+            if sell_all(st, sym, p):
+                st["pos"].pop(sym, None)
+                positions.pop(sym, None)
+        if not positions:
+            st["locked_split"] = split
+            st["flatten_split"] = 0
         save_state(st)
-        log(f"LOCK split{split}: {why}")
+        log(f"LOCK split{split}: {why} remaining={list(positions)}")
         return
     if st.get("locked_split") == split:
         log(f"locked for split{split}, cash"); return
@@ -212,10 +276,14 @@ def tick():
         elif age_h > 3 and abs(ret) < 0.001: reason = "TIME"
         if reason:
             log(f"EXIT {sym} {reason} ret={ret*100:.3f}% age={age_h:.1f}h")
-            place(st, sym, "sell", str(p["qty"]))
-            st["pos"].pop(sym, None)
-            st["cooldown"][sym] = (t + timedelta(minutes=30 if reason == "SL" else 15)).isoformat()
-            positions.pop(sym, None)
+            if sell_all(st, sym, p, price=price):
+                st["pos"].pop(sym, None)
+                st["cooldown"][sym] = (t + timedelta(minutes=30 if reason == "SL" else 15)).isoformat()
+                positions.pop(sym, None)
+            else:
+                # partial/failed sell: keep metadata, retry exit next tick;
+                # cooldown now so entries do not top this position back up
+                st["cooldown"][sym] = (t + timedelta(minutes=30)).isoformat()
     save_state(st)
 
     # --- sizing (tournament-aware) ---
@@ -229,29 +297,45 @@ def tick():
     deployed = sum(float(p.get("qty") or 0) * float(p.get("mark_price") or p.get("avg_cost") or 0)
                    for p in positions.values())
 
-    # --- entries ---
+    # --- entries (with top-ups: the volume cap often accepts only a slice
+    # of the target notional, so accumulate toward target over later ticks
+    # while the signal still holds) ---
     cands = []
     for sym, s in sigs.items():
-        if sym in positions:
-            continue
         cd = st["cooldown"].get(sym)
         if cd and t < datetime.fromisoformat(cd):
             continue
-        if s["enter"]:
-            cands.append((s["score"], sym, s))
+        if not s["enter"]:
+            continue
+        held = 0.0
+        if sym in positions:
+            p = positions[sym]
+            held = float(p["qty"]) * float(p.get("mark_price") or p.get("avg_cost") or s["price"])
+            if held >= notional * 0.85:
+                continue  # already at (near) target size
+        cands.append((s["score"], sym, s, held))
     cands.sort(key=lambda x: -x[0])
-    for score, sym, s in cands:
-        if len(positions) >= maxpos or deployed + notional > 50000:
-            break
-        qty = notional / s["price"]
-        qty_str = f"{qty:.6f}".rstrip("0").rstrip(".")
-        log(f"ENTER {sym} notional=${notional:.0f} price={s['price']} mom4={s['mom4']*100:.2f}% "
+    for score, sym, s, held in cands:
+        want = notional - held
+        if want < 400:
+            continue
+        if sym not in positions and len(positions) >= maxpos:
+            continue
+        if deployed + want > 50000:
+            continue
+        qty = want / s["price"]
+        qty_str = fmt_qty(qty)
+        log(f"ENTER {sym} want=${want:.0f} held=${held:.0f} target=${notional:.0f} "
+            f"price={s['price']} mom4={s['mom4']*100:.2f}% "
             f"mom1={s['mom1']*100:.2f}% dip={s['dip']} score={score:.4f}")
-        order = place(st, sym, "buy", qty_str)
+        order = place(st, sym, "buy", qty_str, price=s["price"])
         if order:
-            st["pos"][sym] = {"entry_t": t.isoformat(), "best": 0.0}
-            positions[sym] = {"qty": qty_str}
-            deployed += notional
+            sent_notional = float(order.get("_sent_qty") or qty) * s["price"]
+            if sym not in st["pos"]:
+                st["pos"][sym] = {"entry_t": t.isoformat(), "best": 0.0}
+            prev_qty = float(positions[sym]["qty"]) if sym in positions else 0.0
+            positions[sym] = {"qty": fmt_qty(prev_qty + float(order.get("_sent_qty") or qty))}
+            deployed += sent_notional
             save_state(st)
 
     # --- min-fills insurance: $2k BTC round trips (buy now, sell next tick)
@@ -260,9 +344,9 @@ def tick():
             and not st.get("minfill"):
         s = sigs.get("BTC-USD")
         if s:
-            qty_str = f"{2000 / s['price']:.6f}".rstrip("0").rstrip(".")
+            qty_str = fmt_qty(2000 / s["price"])
             log("MINFILLS buy BTC $2000")
-            if place(st, "BTC-USD", "buy", qty_str):
+            if place(st, "BTC-USD", "buy", qty_str, price=s["price"]):
                 st["minfill"] = True; st["minfill_t"] = t.isoformat()
                 st["pos"]["BTC-USD"] = {"entry_t": t.isoformat(), "best": 0.0}
                 save_state(st)

@@ -11,6 +11,9 @@ on predicted.gg, MPPM gamma=10 over two 12-hour UTC splits).
   Coinbase public 5-minute candles: 4h momentum + EMA9/21 trend, or a dip-buy
   inside an uptrend. Ranked cross-sectionally by momentum minus volatility.
 - ~$14k notional per position, max 3 concurrent (~$42k deployed of $100k paper).
+  predicted.gg caps each order at 10% of the symbol's last-minute traded
+  volume, so capped orders retry at 95% of `max_qty` and positions top up
+  toward target over later ticks; capped sells exit partially and retry.
 - Exits: take-profit +0.55%, stop-loss -0.30%, trailing stop after +0.35%,
   trend-flip and 3h time stop. Cooldowns after exits.
 - Split-aware optimal stopping: once a split banks ~+$230, flatten and sit in
